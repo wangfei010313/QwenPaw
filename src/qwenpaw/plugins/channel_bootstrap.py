@@ -3,17 +3,34 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 from functools import lru_cache
 import json
 import os
 import platform
 from pathlib import Path
+import stat as stat_module
 import sys
+import threading
 
 from packaging.tags import parse_tag
 
 from .channel_adapter import ChannelRuntimeSettings
+
+_RUNTIME_MANIFEST_LOCK = threading.Lock()
+_RUNTIME_MANIFEST_CACHE: tuple | None = None
+
+
+def _file_stat_key(path: Path) -> tuple[int, int, int, int, int]:
+    st = path.stat()
+    return (
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+    )
 
 
 def _resource_path(root, value):
@@ -61,6 +78,7 @@ def _runtime_resource_context():
 def runtime_manifest():
     """Read the launcher resource manifest, never workspace configuration."""
     # pylint: disable=too-many-branches
+    global _RUNTIME_MANIFEST_CACHE
     from ..__version__ import __version__
 
     root, path, launcher_paths = _runtime_resource_context()
@@ -74,6 +92,30 @@ def runtime_manifest():
         or path.stat().st_size > 1024 * 1024
     ):
         raise ValueError("CHANNEL_RUNTIME_MANIFEST_INVALID")
+    preset_env = os.environ.get("QWENPAW_CHANNEL_PRESET")
+    manifest_key = (
+        str(root),
+        str(path),
+        launcher_paths,
+        __version__,
+        preset_env,
+        _file_stat_key(path),
+    )
+    with _RUNTIME_MANIFEST_LOCK:
+        cached = _RUNTIME_MANIFEST_CACHE
+    if cached is not None and cached[0] == manifest_key:
+        cached_index_path, cached_index_stat, cached_result = cached[1:]
+        executable, support, sites, identity, preset = cached_result
+        try:
+            if (
+                _file_stat_key(cached_index_path) == cached_index_stat
+                and executable.is_file()
+                and support.is_dir()
+                and all(site.is_dir() for site in sites)
+            ):
+                return executable, support, sites, deepcopy(identity), preset
+        except OSError:
+            pass
     data = json.loads(path.read_text(encoding="utf-8"))
     if (
         not isinstance(data, dict)
@@ -171,7 +213,20 @@ def runtime_manifest():
         or any(not site.is_dir() for site in sites)
     ):
         raise ValueError("CHANNEL_RUNTIME_MISSING")
-    return executable, support, sites, identity, preset
+    result = (executable, support, sites, identity, preset)
+    try:
+        index_stat = _file_stat_key(index_path)
+    except OSError:
+        index_stat = None
+    if index_stat is not None:
+        with _RUNTIME_MANIFEST_LOCK:
+            _RUNTIME_MANIFEST_CACHE = (
+                manifest_key,
+                index_path,
+                index_stat,
+                (executable, support, sites, deepcopy(identity), preset),
+            )
+    return result
 
 
 def default_channel_preset():
@@ -200,21 +255,57 @@ def dependency_metadata_identity(sites, identity):
     """Fingerprint immutable metadata with stable site-relative labels."""
     metadata = []
     for index, site in enumerate(sites):
-        for distribution in sorted(site.glob("*.dist-info")):
+        resolved_site = Path(site).resolve()
+        try:
+            with os.scandir(resolved_site) as entries:
+                dist_entries = sorted(
+                    (
+                        entry
+                        for entry in entries
+                        if entry.name.endswith(".dist-info")
+                    ),
+                    key=lambda entry: entry.name,
+                )
+        except OSError:
+            continue
+        for entry in dist_entries:
+            dist_path = Path(entry.path)
+            try:
+                entry_lstat = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            is_reparse = (
+                entry.is_symlink()
+                or getattr(entry_lstat, "st_reparse_tag", 0) != 0
+            )
+            if is_reparse and not dist_path.resolve().is_relative_to(
+                resolved_site,
+            ):
+                raise ValueError("CHANNEL_RUNTIME_MANIFEST_INVALID")
             for name in ("METADATA", "RECORD", "WHEEL"):
-                path = distribution / name
-                if not path.is_file():
+                path = dist_path / name
+                try:
+                    lstat = os.lstat(path)
+                except OSError:
                     continue
-                if not path.resolve().is_relative_to(site):
-                    raise ValueError("CHANNEL_RUNTIME_MANIFEST_INVALID")
-                stat = path.stat()
+                if stat_module.S_ISLNK(lstat.st_mode):
+                    resolved = path.resolve()
+                    if not resolved.is_relative_to(resolved_site):
+                        raise ValueError("CHANNEL_RUNTIME_MANIFEST_INVALID")
+                    if not resolved.is_file():
+                        continue
+                    file_stat = resolved.stat()
+                elif stat_module.S_ISREG(lstat.st_mode):
+                    file_stat = lstat
+                else:
+                    continue
                 metadata.append(
                     (
-                        f"{index}/{path.relative_to(site).as_posix()}",
+                        f"{index}/{entry.name}/{name}",
                         path,
-                        stat.st_mtime_ns,
-                        stat.st_ctime_ns,
-                        stat.st_size,
+                        file_stat.st_mtime_ns,
+                        file_stat.st_ctime_ns,
+                        file_stat.st_size,
                     ),
                 )
     return _bundle_dependency_fingerprint(identity, tuple(metadata))

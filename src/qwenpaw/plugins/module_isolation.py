@@ -291,6 +291,37 @@ def _norm(path: Any) -> str:
     return os.path.normcase(os.path.realpath(str(path)))
 
 
+def _make_path_normalizer():
+    """Return ``(norm_file, norm_dir)`` backed by a per-call dir cache.
+
+    Resolving each unique parent directory once via :func:`_norm` avoids
+    thousands of redundant ``realpath`` syscalls when scanning
+    ``sys.modules``, while preserving symlink and junction semantics.
+    """
+    dir_cache: Dict[str, str] = {}
+
+    def _norm_dir(path: Any) -> str:
+        raw = str(path)
+        cached = dir_cache.get(raw)
+        if cached is None:
+            cached = _norm(raw)
+            dir_cache[raw] = cached
+        return cached
+
+    def _norm_file(path: Any) -> str:
+        raw = str(path)
+        if ".." in raw or not os.path.isabs(raw):
+            return _norm(raw)
+        parent, name = os.path.split(raw)
+        if not name or (os.name == "nt" and "~" in name):
+            return _norm(raw)
+        if os.path.islink(raw):
+            return _norm(raw)
+        return os.path.join(_norm_dir(parent), os.path.normcase(name))
+
+    return _norm_file, _norm_dir
+
+
 def strip_plugin_sys_path(source_path: Any) -> None:
     """Remove *source_path* and its subdirectories from ``sys.path``.
 
@@ -335,9 +366,14 @@ def sweep_bare_tree_modules(
     root = _norm(source_path)
     prefix = root + os.sep
     missing = object()
+    norm_file, norm_dir = _make_path_normalizer()
 
-    def _under(path: Any) -> bool:
-        resolved = _norm(path)
+    def _under_file(path: Any) -> bool:
+        resolved = norm_file(path)
+        return resolved == root or resolved.startswith(prefix)
+
+    def _under_dir(path: Any) -> bool:
+        resolved = norm_dir(path)
         return resolved == root or resolved.startswith(prefix)
 
     def _remove_or_restore(name: str, mod: Any, previous: Any) -> None:
@@ -360,7 +396,7 @@ def sweep_bare_tree_modules(
         try:
             mod_file = getattr(mod, "__file__", None)
             if mod_file is not None:
-                if _under(mod_file):
+                if _under_file(mod_file):
                     _remove_or_restore(name, mod, previous)
                 continue
             # Namespace packages have no __file__; match by __path__.
@@ -372,7 +408,7 @@ def sweep_bare_tree_modules(
             except KeyError:
                 _remove_or_restore(name, mod, previous)
                 continue
-            if portions and any(_under(p) for p in portions):
+            if portions and any(_under_dir(p) for p in portions):
                 _remove_or_restore(name, mod, previous)
         except Exception:  # pylint: disable=broad-except
             # Best-effort cleanup: lazy-module proxies or broken path
@@ -533,6 +569,7 @@ def snapshot_plugin_import_state(
     }
     root = _norm(source_path)
     sep = root + os.sep
+    norm_file, norm_dir = _make_path_normalizer()
     bare: dict[str, Any] = {}
     for key, mod in list(sys.modules.items()):
         if key in modules:
@@ -540,14 +577,14 @@ def snapshot_plugin_import_state(
         origin = getattr(mod, "__file__", None)
         if origin is None:
             continue
-        resolved = _norm(origin)
+        resolved = norm_file(origin)
         if resolved == root or resolved.startswith(sep):
             bare[key] = mod
     path_entries = [
         entry
         for entry in sys.path
         if os.path.isabs(entry)
-        and (_norm(entry) == root or _norm(entry).startswith(sep))
+        and (norm_dir(entry) == root or norm_dir(entry).startswith(sep))
     ]
     finder = get_namespace_finder()
     return {
@@ -622,6 +659,7 @@ def probe_plugin_source(
     module = importlib.util.module_from_spec(spec)
     module.__dict__["__builtins__"] = plugin_builtins
     previous_paths = list(sys.path)
+    modules_before = dict(sys.modules)
     try:
         sys.modules[probe_name] = module
         module.__package__ = probe_name
@@ -642,7 +680,11 @@ def probe_plugin_source(
             )
     finally:
         try:
-            finish_probe_import(plugin_id, source_path)
+            finish_probe_import(
+                plugin_id,
+                source_path,
+                previous_modules=modules_before,
+            )
         finally:
             root = _norm(source_path)
             current = tuple(sys.path)
@@ -668,11 +710,16 @@ def probe_plugin_source(
                             del sys.path[index]
 
 
-def finish_probe_import(plugin_id: str, source_path: Path) -> None:
+def finish_probe_import(
+    plugin_id: str,
+    source_path: Path,
+    *,
+    previous_modules: Optional[Mapping[str, Any]] = None,
+) -> None:
     """Drop the probe namespace so later sweeps are not exempt."""
     probe_name = plugin_module_name(plugin_id, probe=True)
     unregister_namespace(probe_name)
-    sweep_bare_tree_modules(source_path)
+    sweep_bare_tree_modules(source_path, previous_modules)
     prefix = probe_name + "."
     for key in list(sys.modules):
         if key == probe_name or key.startswith(prefix):

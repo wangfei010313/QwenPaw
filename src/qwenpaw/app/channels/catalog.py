@@ -3,15 +3,21 @@
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
-import logging
 import json
+import logging
+import weakref
 
 from packaging.version import Version
 
 from ...plugins.official_channel_catalog import official_channel_owners
 
 logger = logging.getLogger(__name__)
+_INFLIGHT_CATALOG_FILES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    asyncio.Task,
+] = weakref.WeakKeyDictionary()
 
 OFFICIAL_CHANNEL_OWNERS = official_channel_owners()
 RESPONSE_FIELDS = frozenset(
@@ -229,12 +235,33 @@ def get_configurable_channel_catalog(saved_keys=()):
     return _assemble_channel_catalog(saved_keys, *_catalog_files())
 
 
-async def get_configurable_channel_catalog_async(saved_keys=()):
-    """Read passive files off-loop, then merge current runtime registrations."""
+async def _load_catalog_files_coalesced():
+    """Coalesce concurrent passive catalog reads on the active event loop."""
     from ...utils.io_utils import run_sync_io
 
+    loop = asyncio.get_running_loop()
+    inflight = _INFLIGHT_CATALOG_FILES.get(loop)
+    shared = inflight is not None and not inflight.done()
+    if not shared:
+        task = asyncio.create_task(run_sync_io(_catalog_files))
+        _INFLIGHT_CATALOG_FILES[loop] = task
+
+        def _clear(done_task: asyncio.Task) -> None:
+            if _INFLIGHT_CATALOG_FILES.get(loop) is done_task:
+                _INFLIGHT_CATALOG_FILES.pop(loop, None)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_clear)
+        inflight = task
+    files = await asyncio.shield(inflight)
+    return deepcopy(files) if shared else files
+
+
+async def get_configurable_channel_catalog_async(saved_keys=()):
+    """Read passive files off-loop, then merge current runtime registrations."""
     saved_keys = tuple(saved_keys)
-    files = await run_sync_io(_catalog_files)
+    files = await _load_catalog_files_coalesced()
     return _assemble_channel_catalog(saved_keys, *files)
 
 

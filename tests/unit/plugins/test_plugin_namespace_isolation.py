@@ -1068,3 +1068,96 @@ class TestFallthroughIsolation:
             await _load(loader, plugin_dir)
 
         assert "nsp_dir" not in sys.modules
+
+    def test_probe_import_skips_unchanged_module_locations(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        """Probe cleanup must not normalize every preloaded module."""
+        from qwenpaw.plugins import module_isolation
+
+        plugin_dir = tmp_path / "probe-incremental"
+        plugin_dir.mkdir()
+        entry = plugin_dir / "plugin.py"
+        entry.write_text(_REGISTER_OK, encoding="utf-8")
+
+        stable_name = "_qwenpaw_probe_unchanged_module"
+        stable_module = types.ModuleType(stable_name)
+        stable_path = str(tmp_path.parent / "stable_probe.py")
+        stable_module.__file__ = stable_path
+        sys.modules[stable_name] = stable_module
+
+        normalized = []
+        real_norm = module_isolation._norm
+
+        def _record_norm(path):
+            normalized.append(str(path))
+            return real_norm(path)
+
+        monkeypatch.setattr(module_isolation, "_norm", _record_norm)
+        try:
+            module_isolation.probe_plugin_source(
+                "probe-incremental",
+                plugin_dir,
+                entry,
+            )
+        finally:
+            sys.modules.pop(stable_name, None)
+
+        assert stable_path not in normalized
+
+    def test_full_sweep_and_snapshot_deduplicate_parent_dir_norm(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        """Full sweep and snapshot resolve each parent directory once."""
+        from qwenpaw.plugins import module_isolation
+
+        plugin_dir = tmp_path / "plugin-dir"
+        plugin_dir.mkdir()
+        shared_dir = tmp_path / "shared-host-dir"
+        shared_dir.mkdir()
+
+        created = []
+        for idx in range(5):
+            name = f"_qwenpaw_shared_dir_mod_{idx}"
+            mod = types.ModuleType(name)
+            path = shared_dir / f"mod_{idx}.py"
+            path.write_text("", encoding="utf-8")
+            mod.__file__ = str(path)
+            sys.modules[name] = mod
+            created.append(name)
+
+        bare_name = "_qwenpaw_plugin_bare_mod"
+        bare_mod = types.ModuleType(bare_name)
+        bare_path = plugin_dir / "bare.py"
+        bare_path.write_text("", encoding="utf-8")
+        bare_mod.__file__ = str(bare_path)
+        sys.modules[bare_name] = bare_mod
+        created.append(bare_name)
+
+        calls = []
+        real_norm = module_isolation._norm
+
+        def _record_norm(path):
+            calls.append(str(path))
+            return real_norm(path)
+
+        monkeypatch.setattr(module_isolation, "_norm", _record_norm)
+        try:
+            snap = module_isolation.snapshot_plugin_import_state(
+                "plugin-dir",
+                plugin_dir,
+            )
+            assert bare_name in snap["bare"]
+            assert calls.count(str(shared_dir)) == 1
+
+            calls.clear()
+            module_isolation.sweep_bare_tree_modules(plugin_dir)
+            assert bare_name not in sys.modules
+            assert calls.count(str(shared_dir)) == 1
+        finally:
+            for name in created:
+                sys.modules.pop(name, None)

@@ -218,6 +218,21 @@ def _metadata_slot(root_identity, plugin_id):
     return {}
 
 
+def _archive_stat_key(root, filename: str):
+    """Return a stat fingerprint for filesystem-backed archives, else None."""
+    if not isinstance(root, Path):
+        return None
+    archive_path = root / filename
+    st = archive_path.stat()
+    return (
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+    )
+
+
 def bundled_channel_description(plugin_id: str):
     """Cache authenticated passive fields, never paths or executable data."""
     from ..__version__ import __version__
@@ -232,9 +247,14 @@ def bundled_channel_description(plugin_id: str):
         cached = _metadata_slot((type(root), str(root)), plugin_id)
         index = _bundled_index(root)
         row = {row["plugin_id"]: row for row in index["plugins"]}[plugin_id]
-        payload = _bundled_archive(root, row)
-        identity = (__version__, json.dumps(index, sort_keys=True))
+        archive_stat = _archive_stat_key(root, row["filename"])
+        identity = (
+            __version__,
+            json.dumps(index, sort_keys=True),
+            archive_stat,
+        )
         if cached.get("identity") != identity:
+            payload = _bundled_archive(root, row)
             with _extracted_channel_source(plugin_id, row, payload) as source:
                 manifest = PluginManifest.from_dict(
                     json.loads(

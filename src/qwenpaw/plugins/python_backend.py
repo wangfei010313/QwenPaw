@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import stat as stat_module
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -128,24 +129,88 @@ def _host_dependency_state():
     return paths, tuple(loaded)
 
 
-def _host_file_witness(origin, locations=()):
+def _resolve_with_dir_cache(
+    value: str,
+    dir_cache: dict[str, Path],
+    *,
+    lstat_result: os.stat_result | None = None,
+) -> Path:
+    """Resolve *value* while caching resolved parent directories."""
+    if ".." in value or not os.path.isabs(value):
+        return Path(value).resolve()
+    if lstat_result is None:
+        try:
+            lstat_result = os.lstat(value)
+        except OSError:
+            lstat_result = None
+    if lstat_result is not None and stat_module.S_ISREG(lstat_result.st_mode):
+        parent, name = os.path.split(value)
+        if name and not (os.name == "nt" and "~" in name):
+            resolved_parent = dir_cache.get(parent)
+            if resolved_parent is None:
+                resolved_parent = Path(parent).resolve()
+                dir_cache[parent] = resolved_parent
+            return resolved_parent / name
+    cached = dir_cache.get(value)
+    if cached is None:
+        cached = Path(value).resolve()
+        if lstat_result is not None and stat_module.S_ISDIR(
+            lstat_result.st_mode,
+        ):
+            dir_cache[value] = cached
+    return cached
+
+
+def _host_file_witness(origin, locations=(), *, dir_cache=None):
+    cache = dir_cache if dir_cache is not None else {}
     values = []
     for value in dict.fromkeys((origin, *locations)):
         path = Path(value)
-        while not path.exists() and path.parent != path:
-            path = path.parent
-        stat = path.stat()
+        stat_result = None
+        resolved_path = None
+        try:
+            lstat_result = os.lstat(path)
+        except OSError:
+            lstat_result = None
+        if lstat_result is not None and stat_module.S_ISREG(
+            lstat_result.st_mode,
+        ):
+            stat_result = lstat_result
+            resolved_path = _resolve_with_dir_cache(
+                str(path),
+                cache,
+                lstat_result=lstat_result,
+            )
+        else:
+            while not path.exists() and path.parent != path:
+                path = path.parent
+            stat_result = path.stat()
+            resolved_path = _resolve_with_dir_cache(str(path), cache)
         values.append(
             (
-                str(path.resolve()),
-                stat.st_dev,
-                stat.st_ino,
-                stat.st_size,
-                stat.st_mtime_ns,
-                stat.st_ctime_ns,
+                str(resolved_path),
+                stat_result.st_dev,
+                stat_result.st_ino,
+                stat_result.st_size,
+                stat_result.st_mtime_ns,
+                stat_result.st_ctime_ns,
             ),
         )
     return tuple(values)
+
+
+def _verify_host_file_witnesses(facts) -> bool:
+    """Verify recorded file witnesses off the event loop."""
+    dir_cache: dict[str, Path] = {}
+    return all(
+        _host_file_witness(
+            fact.origin,
+            fact.locations,
+            dir_cache=dir_cache,
+        )
+        == fact.file_witness
+        for fact in facts
+    )
 
 
 def _capture_host_module_facts(code_root, loaded, known):
@@ -166,8 +231,12 @@ def _capture_host_module_facts(code_root, loaded, known):
                 facts.append(fact)
         else:
             pending.append((key, identity))
+    dir_cache: dict[str, Path] = {}
     origins = tuple((key[0], key[2]) for key, _identity in pending)
-    resolved = {origin: Path(origin).resolve() for _name, origin in origins}
+    resolved = {
+        origin: _resolve_with_dir_cache(origin, dir_cache)
+        for _name, origin in origins
+    }
     standard = _stdlib_modules(origins, resolved)
     for key, identity in pending:
         name, module_id, origin, locations = key
@@ -181,7 +250,7 @@ def _capture_host_module_facts(code_root, loaded, known):
             module_id,
             os.path.abspath(origin),
             locations,
-            _host_file_witness(origin, locations),
+            _host_file_witness(origin, locations, dir_cache=dir_cache),
             namespace=not isinstance(
                 identity[0].__dict__.get("__file__"),
                 str,
@@ -276,6 +345,16 @@ class PythonServices:
     drop_instance: Callable
     unregister_plugin: Callable
     dependency_environment: Callable | None = None
+
+
+def _read_only_dependency_environment(factory):
+    """Fetch dependency context without hashing immutable bundle files."""
+    if factory is None:
+        return None
+    try:
+        return factory(include_immutable_identity=False)
+    except TypeError:
+        return factory()
 
 
 class PythonBackend:
@@ -490,7 +569,11 @@ class PythonBackend:
         cwd = os.getcwd()
         paths = _host_paths(cwd)
         factory = getattr(self.services, "dependency_environment", None)
-        context = await run_sync_io(factory) if factory is not None else None
+        context = (
+            await run_sync_io(_read_only_dependency_environment, factory)
+            if factory is not None
+            else None
+        )
         async with _shared_observation(prepared.targets):
             prepared.validate()
             try:
@@ -580,7 +663,10 @@ class PythonBackend:
 
         factory = getattr(self.services, "dependency_environment", None)
         if context is None and factory is not None:
-            context = await run_sync_io(factory)
+            context = await run_sync_io(
+                _read_only_dependency_environment,
+                factory,
+            )
         if validate is not None:
             validate()
         for _ in range(2):
@@ -656,16 +742,20 @@ class PythonBackend:
     @staticmethod
     async def reconcile_host_observations(usage):
         """Settle detached tails without replacing their first file witnesses."""
+        from ..utils.io_utils import run_sync_io
         from .dependency_usage import DependencyEnvironment
         from .install_lock import environment_observation
 
         for token, progress in usage.pending_host_observations():
             try:
                 async with environment_observation(progress.roots):
-                    valid = _host_paths(os.getcwd()) == progress.paths and all(
-                        _host_file_witness(fact.origin, fact.locations)
-                        == fact.file_witness
-                        for fact in progress.facts
+                    valid = (
+                        _host_paths(os.getcwd()) == progress.paths
+                        and await run_sync_io(
+                            _verify_host_file_witnesses,
+                            progress.facts,
+                        )
+                        and _host_paths(os.getcwd()) == progress.paths
                     )
                     usage.finish_host_module_observation(
                         token,
@@ -750,9 +840,11 @@ class PythonBackend:
                         if not tail:
                             return
                         captured = (paths, tail)
-                    # The tail is detached before yielding. Its first file witness
-                    # survives cancellation, removal and a subsequent disk upgrade.
-                    facts = _capture_host_module_facts(
+                    # The tail is detached while holding environment exclusion
+                    # and completion shielding, so its first file witness
+                    # survives cancellation, removal and a later disk upgrade.
+                    facts = await run_sync_io(
+                        _capture_host_module_facts,
                         description.source_path,
                         tail,
                         known,

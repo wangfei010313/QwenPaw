@@ -532,7 +532,12 @@ class PluginLoader:  # pylint: disable=too-many-public-methods
     def _channel_runtime_for(self, manifest):
         return self._channel_backend.runtime_for(manifest)
 
-    def _dependency_environment(self, snapshot=None):
+    def _dependency_environment(
+        self,
+        snapshot=None,
+        *,
+        include_immutable_identity: bool = True,
+    ):
         """Select host installation policy independently of plugin kind."""
         from .dependency_context import DependencyEnvironmentContext
         from .execution.environment import shared_dependency_paths
@@ -553,7 +558,10 @@ class PluginLoader:  # pylint: disable=too-many-public-methods
                 or runtime.dependency_install_target is None
             ):
                 raise ValueError("CHANNEL_RUNTIME_MISSING")
-            context = DependencyEnvironmentContext.from_runtime(runtime)
+            context = DependencyEnvironmentContext.from_runtime(
+                runtime,
+                include_immutable_identity=include_immutable_identity,
+            )
             return context
         if snapshot is not None:
             return DependencyEnvironmentContext.from_snapshot(snapshot)
